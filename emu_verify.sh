@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # emu_verify.sh — GitHub Actions (ubuntu-latest), Android emulator booted.
+# v4 (i28149): v3 + на DPV-странице consent жмём «Send SMS» (тап по тексту),
+#              снимаем что появилось (SMS-композер: номер/текст), пробуем «Send».
 # v3 (i28086): обход Chrome FirstRun (--disable-fre + тап «Use without an account»),
 #              дамп resolver'а активностей для https-URL + скриншоты/uiautomator-текст.
 set -u
@@ -177,7 +179,48 @@ if [ -n "$HTTPS_URL" ]; then
   log "focus_after_reopen=$(focus_now | cut -c1-200)"
 fi
 
+# ---------- DPV consent: ждём «Send SMS» и жмём ----------
+send_tapped=0
+for w in 1 2 3 4 5 6 7 8 9 10 11 12; do
+  ui_texts "pre$w"
+  if grep -qx 'Send SMS' out/uitext_pre$w.txt 2>/dev/null; then
+    log "consent_ui=$(tr '\n' ';' < out/uitext_pre$w.txt | cut -c1-400)"
+    if tap_text "Send SMS"; then
+      send_tapped=1
+      log "tapped_send_sms=1"
+      break
+    fi
+  fi
+  sleep 3
+done
+if [ $send_tapped -eq 0 ]; then
+  log "tapped_send_sms=0 ui=$(tr '\n' ';' < out/uitext_pre12.txt 2>/dev/null | cut -c1-400)"
+fi
+sleep 5
+adb shell dumpsys window 2>/dev/null | grep -E 'mCurrentFocus|mFocusedApp' | head -2 | tr -d '\r' | tr '\n' ' ' > out/focus_after_sms.txt 2>&1 || true
+log "focus_after_sms=$(cat out/focus_after_sms.txt 2>/dev/null | cut -c1-200)"
+ui_texts after_sms
+log "ui_after_sms=$(tr '\n' ';' < out/uitext_after_sms.txt 2>/dev/null | cut -c1-400)"
+adb exec-out screencap -p > out/shot_after_sms.png 2>/dev/null || true
+adb shell dumpsys activity activities > out/activity_after_sms.txt 2>&1 || true
+
 # ---------- snapshots: 24 x 5 c ----------
+sms_sent=0
+for i in $(seq 1 24); do
+  ts=$(date -u +%H:%M:%S)
+  adb shell dumpsys window 2>/dev/null | grep -E 'mCurrentFocus|mFocusedApp' > out/focus_s$i.txt 2>&1 || true
+  adb exec-out screencap -p > out/shot_s$i.png 2>/dev/null || true
+  ui_texts "s$i"
+  # если открылся SMS-композер — пробуем отправить кнопкой Send (один раз)
+  if [ $sms_sent -eq 0 ]; then
+    if grep -qx 'Send' out/uitext_s$i.txt 2>/dev/null || grep -qx 'Send message' out/uitext_s$i.txt 2>/dev/null; then
+      if tap_text 'Send'; then sms_sent=1; log "tapped_sms_send=1 at s$i"; sleep 4; fi
+    fi
+  fi
+  log "snap[$i] ts=$ts focus=$(head -1 out/focus_s$i.txt 2>/dev/null | tr -d '\r' | cut -c1-140) ui=$(tr '\n' ';' < out/uitext_s$i.txt 2>/dev/null | cut -c1-400)"
+  sleep 5
+done
+
 for i in $(seq 1 24); do
   ts=$(date -u +%H:%M:%S)
   adb shell dumpsys window 2>/dev/null | grep -E 'mCurrentFocus|mFocusedApp' > out/focus_s$i.txt 2>&1 || true
