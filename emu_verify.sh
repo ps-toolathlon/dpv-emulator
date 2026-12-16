@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# emu_verify.sh — run inside GitHub Actions (ubuntu-latest) while Android emulator is booted
+# emu_verify.sh — GitHub Actions (ubuntu-latest), Android emulator booted.
+# v3 (i28086): обход Chrome FirstRun (--disable-fre + тап «Use without an account»),
+#              дамп resolver'а активностей для https-URL + скриншоты/uiautomator-текст.
 set -u
 
 mkdir -p out
@@ -10,7 +12,7 @@ log() {
   fi
 }
 
-log "start, SC=${SC:-} POLL_URL=${POLL_URL:-}"
+log "start v3, SC=${SC:-} POLL_URL=${POLL_URL:-}"
 
 adb wait-for-device
 
@@ -27,6 +29,7 @@ adb shell getprop ro.product.model > out/device_model.txt 2>&1
 adb shell pm list packages > out/packages.txt 2>&1
 grep -c . out/packages.txt > out/packages_count.txt 2>&1
 log "packages=$(cat out/packages_count.txt 2>/dev/null) gms=$(adb shell pm list packages | grep -c com.google.android.gms)"
+adb shell pm list packages 2>/dev/null | grep -iE 'chrome|gms|gsf|vending' > out/pkgs_google.txt 2>&1 || true
 
 # ensure screen on
 adb shell input keyevent KEYCODE_WAKEUP || true
@@ -56,7 +59,7 @@ curl -s -L -m 40 -A "$UA" -o out/shorturl.html -w '%{url_effective}\n' "https://
 log "shorturl bytes=$(wc -c < out/shorturl.html) url=$(cat out/shorturl_url.txt)"
 
 INTENT=$(python3 - <<'PY'
-import re, json
+import re
 h = open('out/shorturl.html', encoding='utf-8', errors='ignore').read()
 h2 = h.replace('\\u003d', '=').replace('\\u0026', '&').replace('\\u003c', '<').replace('\\u003e', '>').replace('\\/', '/')
 m = re.search(r'intent://.*?end;', h2, re.S)
@@ -66,8 +69,6 @@ PY
 printf '%s' "$INTENT" > out/intent.txt
 log "intent_len=${#INTENT} intent_head=${INTENT:0:120}"
 
-# --- FIX (i27713): https URL = intent:// -> https:// with the "#Intent;...;end;" fragment stripped;
-#     component taken from the intent URI (fallback: GMS DeepLinkActivity).
 HTTPS_URL=$(python3 - <<'PY'
 import re
 s = open('out/intent.txt', encoding='utf-8', errors='ignore').read().strip()
@@ -86,59 +87,109 @@ printf '%s' "$HTTPS_URL" > out/https_url.txt
 printf '%s' "$COMP" > out/component.txt
 log "https_url=$HTTPS_URL comp=$COMP"
 
-# confirm the component exists in the GMS package of this image
-adb shell dumpsys package com.google.android.gms 2>/dev/null | grep -i 'DeepLinkActivity' | head -5 > out/component_lookup.txt 2>&1 || true
-log "component_lookup=$(head -1 out/component_lookup.txt 2>/dev/null | tr -d '\r' | cut -c1-200)"
-
 q() { python3 -c 'import shlex,sys;print(shlex.quote(sys.argv[1]))' "$1"; }
-QURL=$(q "$HTTPS_URL")
-QCOMP=$(q "$COMP")
-QINTENT=$(q "$INTENT")
 
-amrun() {
-  label="$1"; cmd="$2"
-  adb shell "$cmd" > "out/amstart_$label.txt" 2>&1 || true
-  log "am[$label]=$(tr '\n' ' ' < "out/amstart_$label.txt" 2>/dev/null | cut -c1-320)"
-  if grep -q 'Error' "out/amstart_$label.txt" 2>/dev/null; then return 1; fi
-  return 0
+# ---------- discovery: кто в этом образе обрабатывает https-URL ----------
+if [ -n "$HTTPS_URL" ]; then
+  QURL=$(q "$HTTPS_URL")
+  adb shell "cmd package query-activities --components -a android.intent.action.VIEW -d $QURL" > out/query_activities_components.txt 2>&1 || true
+  adb shell "cmd package query-activities -a android.intent.action.VIEW -d $QURL" > out/query_activities.txt 2>&1 || true
+  adb shell "cmd package resolve-activity --brief -a android.intent.action.VIEW -d $QURL" > out/resolve_activity.txt 2>&1 || true
+  adb shell "cmd package query-activities --components -a android.intent.action.VIEW -c android.intent.category.BROWSABLE -d https://accounts.google.com/" > out/query_activities_google.txt 2>&1 || true
+  adb shell dumpsys package com.google.android.gms > out/dumpsys_gms.txt 2>&1 || true
+  grep -iE 'deeplink|aang|auth' out/dumpsys_gms.txt | head -100 > out/dumpsys_gms_auth.txt 2>&1 || true
+  adb shell dumpsys package com.android.chrome 2>/dev/null | grep -iE 'versionName' | head -3 > out/chrome_version.txt 2>&1 || true
+  log "query_act_components=$(tr '\n' '|' < out/query_activities_components.txt | cut -c1-600)"
+  log "resolve_act=$(tr '\n' ' ' < out/resolve_activity.txt | cut -c1-300)"
+  log "query_google=$(tr '\n' '|' < out/query_activities_google.txt | cut -c1-400)"
+  log "gms_auth=$(tr '\n' '|' < out/dumpsys_gms_auth.txt | cut -c1-500)"
+fi
+
+focus_now() { adb shell dumpsys window 2>/dev/null | grep -E 'mCurrentFocus|mFocusedApp' | head -2 | tr -d '\r' | tr '\n' ' '; }
+
+ui_texts() { # $1 tag
+  adb shell uiautomator dump /sdcard/ui.xml >/dev/null 2>&1 || true
+  adb shell cat /sdcard/ui.xml > "out/ui_$1.xml" 2>/dev/null || true
+  grep -o 'text="[^"]*"' "out/ui_$1.xml" 2>/dev/null | sed 's/^text="//; s/"$//' | grep -v '^$' | head -60 > "out/uitext_$1.txt" || true
+}
+
+tap_text() { # $1 exact text
+  adb shell uiautomator dump /sdcard/ui.xml >/dev/null 2>&1 || true
+  adb shell cat /sdcard/ui.xml > out/ui_tap.xml 2>/dev/null || true
+  coords=$(python3 - "$1" <<'PY'
+import re, sys
+needle = sys.argv[1]
+s = open('out/ui_tap.xml', encoding='utf-8', errors='ignore').read()
+for m in re.finditer(r'<node[^>]*?>', s):
+    tag = m.group(0)
+    tm = re.search(r'text="([^"]*)"', tag)
+    if tm and tm.group(1) == needle:
+        b = re.search(r'bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', tag)
+        if b:
+            x1, y1, x2, y2 = map(int, b.groups())
+            print((x1+x2)//2, (y1+y2)//2)
+            break
+PY
+)
+  if [ -n "$coords" ]; then
+    adb shell input tap $coords
+    log "TAP '$1' at $coords"
+    return 0
+  fi
+  return 1
+}
+
+open_url() {
+  adb shell "am start -W -a android.intent.action.VIEW -d $QURL -p com.android.chrome" > out/amstart_chrome.txt 2>&1 || true
+  log "am[chrome]=$(tr '\n' ' ' < out/amstart_chrome.txt | cut -c1-300)"
 }
 
 if [ -n "$HTTPS_URL" ]; then
-  # main path: clean https URL + explicit GMS DeepLinkActivity component
-  if ! amrun https_component "am start -W -a android.intent.action.VIEW -d $QURL -n $QCOMP"; then
-    # fallback 1: implicit VIEW with the https URL (browser chooser)
-    amrun https_bare "am start -W -a android.intent.action.VIEW -d $QURL" || true
-    # fallback 2: force Chrome
-    amrun https_chrome "am start -W -a android.intent.action.VIEW -d $QURL com.android.chrome" || true
-  fi
-else
-  log "no https url parsed from intent, fallback to raw intent / g.co link"
-  if ! amrun intent_component "am start -W -a android.intent.action.VIEW -d $QINTENT -n $QCOMP"; then
-    amrun plain "am start -W -a android.intent.action.VIEW -d $(q "https://g.co/verify/$SC")" || true
-  fi
+  # ---------- обход FirstRun Chrome: command-line флаги + debug-app ----------
+  adb shell "echo 'chrome --disable-fre --no-default-browser-check --no-first-run' > /data/local/tmp/chrome-command-line" || true
+  adb shell chmod 644 /data/local/tmp/chrome-command-line || true
+  adb shell am set-debug-app --persistent com.android.chrome || true
+  adb shell am force-stop com.android.chrome || true
+  sleep 1
+  log "chrome_cl=$(adb shell cat /data/local/tmp/chrome-command-line 2>/dev/null | tr -d '\r' | cut -c1-160)"
+
+  open_url
+  sleep 6
+  log "focus_0=$(focus_now | cut -c1-200)"
+  ui_texts 0
+  log "ui_0=$(tr '\n' ';' < out/uitext_0.txt | cut -c1-300)"
+
+  # тапаем кнопки FirstRun/sync по очереди (не больше 4 итераций)
+  for k in 1 2 3 4; do
+    tapped=0
+    for label in "Use without an account" "No, thanks" "No thanks" "Skip" "Got it"; do
+      if tap_text "$label"; then tapped=1; sleep 4; break; fi
+    done
+    if [ $tapped -eq 0 ]; then break; fi
+    log "focus_k$k=$(focus_now | cut -c1-200)"
+    ui_texts "$k"
+    log "ui_k$k=$(tr '\n' ';' < out/uitext_$k.txt | cut -c1-300)"
+  done
+
+  # после FRE — повторно отдаём URL
+  open_url
+  sleep 6
+  log "focus_after_reopen=$(focus_now | cut -c1-200)"
 fi
 
-sleep 3
-adb shell dumpsys activity activities 2>/dev/null | grep -E 'topResumedActivity|ResumedActivity' | head -5 > out/after_start_activity.txt 2>&1 || true
-log "after_start=$(head -1 out/after_start_activity.txt 2>/dev/null | tr -d '\r' | cut -c1-200)"
-adb logcat -d -t 800 2>/dev/null | grep -iE 'DeepLinkActivity|START u0' | tail -20 > out/logcat_start.txt 2>&1 || true
-log "logcat_start=$(head -1 out/logcat_start.txt 2>/dev/null | tr -d '\r' | cut -c1-200)"
-
-# snapshots: 30 x 5s = 150s
-for i in $(seq 1 30); do
+# ---------- snapshots: 24 x 5 c ----------
+for i in $(seq 1 24); do
   ts=$(date -u +%H:%M:%S)
-  adb shell dumpsys window 2>/dev/null | grep -E 'mCurrentFocus|mFocusedApp' > out/focus_$i.txt 2>&1 || true
-  adb shell dumpsys activity activities 2>/dev/null | grep -E 'topResumedActivity|ResumedActivity' | head -5 > out/act_$i.txt 2>&1 || true
-  adb exec-out screencap -p > out/shot_$i.png 2>/dev/null || true
+  adb shell dumpsys window 2>/dev/null | grep -E 'mCurrentFocus|mFocusedApp' > out/focus_s$i.txt 2>&1 || true
+  adb exec-out screencap -p > out/shot_s$i.png 2>/dev/null || true
   if [ $((i % 2)) -eq 1 ]; then
-    adb shell uiautomator dump /sdcard/ui.xml >/dev/null 2>&1 || true
-    adb pull /sdcard/ui.xml out/ui_$i.xml >/dev/null 2>&1 || true
-    adb shell "cat /sdcard/ui.xml" 2>/dev/null | grep -o 'text="[^"]*"' | head -60 > out/uitext_$i.txt 2>&1 || true
+    ui_texts "s$i"
   fi
-  log "snap[$i] focus=$(head -1 out/focus_$i.txt 2>/dev/null | tr -d '\r' | cut -c1-160) ui=$(tr '\n' ';' < out/uitext_$i.txt 2>/dev/null | cut -c1-300)"
+  log "snap[$i] ts=$ts focus=$(head -1 out/focus_s$i.txt 2>/dev/null | tr -d '\r' | cut -c1-140) ui=$(tr '\n' ';' < out/uitext_s$i.txt 2>/dev/null | cut -c1-260)"
   sleep 5
 done
 
 adb logcat -d -t 4000 > out/logcat.txt 2>&1 || true
 adb shell dumpsys activity activities > out/activity_final.txt 2>&1 || true
+ui_texts final
 log "done"
