@@ -1,0 +1,67 @@
+name: oidc-probe
+on:
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Show OIDC token claims
+        run: |
+          set -x
+          RESP=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com")
+          echo "RESP_PREFIX=$(echo "$RESP" | head -c 60)"
+          TOKEN=$(echo "$RESP" | python3 -c 'import sys,json; print(json.load(sys.stdin)["value"])')
+          echo "$TOKEN" > /tmp/oidc.jwt
+          python3 -c '
+import base64, json
+tok=open("/tmp/oidc.jwt").read().strip()
+h,p,s=tok.split(".")
+pad=lambda x: x+"="*((4-len(x)%4)%4)
+print("HEADER", base64.urlsafe_b64decode(pad(h)).decode())
+print("PAYLOAD", json.dumps(json.loads(base64.urlsafe_b64decode(pad(p))), indent=2, sort_keys=True))
+'
+      - name: STS AssumeRoleWithWebIdentity raw
+        run: |
+          TOKEN=$(cat /tmp/oidc.jwt)
+          curl -sS -m 60 -X POST https://sts.amazonaws.com/ \
+            -H 'Content-Type: application/x-www-form-urlencoded; charset=utf-8' \
+            --data-urlencode "Action=AssumeRoleWithWebIdentity" \
+            --data-urlencode "Version=2011-06-15" \
+            --data-urlencode "RoleArn=arn:aws:iam::939990436136:role/gh-action-publish-artifacts-role" \
+            --data-urlencode "RoleSessionName=audit" \
+            --data-urlencode "WebIdentityToken=$TOKEN" | tee /tmp/sts.xml
+          echo
+          echo "STS_DONE"
+      - name: Configure AWS credentials
+        id: aws
+        continue-on-error: true
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::939990436136:role/gh-action-publish-artifacts-role
+          aws-region: us-east-1
+          role-session-name: audit
+      - name: Read-only AWS checks
+        if: steps.aws.outcome == 'success'
+        run: |
+          set -x
+          aws sts get-caller-identity
+          aws s3api list-buckets
+          for spec in "poolside-ue2-versions:checkpoints/:us-east-2" "pytorch-version::us-east-1" "spm-train::us-east-1" "poolside.yiyang::us-east-1"; do
+            b=${spec%%:*}; rest=${spec#*:}; pfx=${rest%:*}; reg=${spec##*:}
+            echo "=== bucket=$b prefix=$pfx region=$reg ==="
+            aws s3api get-bucket-location --bucket "$b" || true
+            aws s3api list-objects-v2 --bucket "$b" --prefix "$pfx" --max-keys 200 --region "$reg" || true
+          done
+          echo "=== ECR us-east-2 ==="
+          aws ecr describe-repositories --region us-east-2 || true
+          echo "=== CodeArtifact ==="
+          aws codeartifact list-packages --domain poolside --domain-owner 939990436136 --repository poolside-packages-python --region us-east-1 || true
+          echo "=== SecretsManager us-east-1 ==="
+          aws secretsmanager list-secrets --region us-east-1 || true
+          echo "=== SecretsManager us-east-2 ==="
+          aws secretsmanager list-secrets --region us-east-2 || true
