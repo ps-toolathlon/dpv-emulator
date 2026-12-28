@@ -15,16 +15,15 @@ jobs:
           set -x
           RESP=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com")
           echo "RESP_PREFIX=$(echo "$RESP" | head -c 60)"
-          TOKEN=$(echo "$RESP" | python3 -c 'import sys,json; print(json.load(sys.stdin)["value"])')
-          echo "$TOKEN" > /tmp/oidc.jwt
-          python3 -c '
-import base64, json
-tok=open("/tmp/oidc.jwt").read().strip()
-h,p,s=tok.split(".")
-pad=lambda x: x+"="*((4-len(x)%4)%4)
-print("HEADER", base64.urlsafe_b64decode(pad(h)).decode())
-print("PAYLOAD", json.dumps(json.loads(base64.urlsafe_b64decode(pad(p))), indent=2, sort_keys=True))
-'
+          echo "$RESP" | python3 -c 'import sys,json; print(json.load(sys.stdin)["value"])' > /tmp/oidc.jwt
+          python3 - <<'PY'
+          import base64, json
+          tok=open("/tmp/oidc.jwt").read().strip()
+          h,p,s=tok.split(".")
+          pad=lambda x: x+"="*((4-len(x)%4)%4)
+          print("HEADER", base64.urlsafe_b64decode(pad(h)).decode())
+          print("PAYLOAD", json.dumps(json.loads(base64.urlsafe_b64decode(pad(p))), indent=2, sort_keys=True))
+          PY
       - name: STS AssumeRoleWithWebIdentity raw
         run: |
           TOKEN=$(cat /tmp/oidc.jwt)
